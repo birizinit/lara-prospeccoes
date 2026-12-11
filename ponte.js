@@ -16,7 +16,7 @@
  *   POST /sessoes-janela      → { desde, ate (epoch ms), pagina, contar?, debug? } → protocolos criados na janela, 50 por
  *                               página, com telefone, atendente e grupo (Aeroporto de Leads do cockpit), só leitura
  *   GET  /agentes             → { agentes, eventos, motivos } — status de cada atendente e o histórico de entrada/pausa/saída
- *                               desde ontem (página "Agentes pausados" do Aeroporto de Oportunidades), só leitura, cache 20 s
+ *                               de hoje (página "Agentes pausados" do Aeroporto de Oportunidades), só leitura, cache 20 s
  *   POST /conversa            → { sessionId } → a conversa inteira do protocolo (cliente, atendente, bot), só leitura
  *
  * ⚠️ A Neppo emite UM token por credencial: outro consumidor que peça token invalida o nosso.
@@ -331,7 +331,7 @@ async function sessoesJanela(c) {
   return out;
 }
 
-/** Atendentes: o status de agora e o que mudou desde ontem (entrou, pausou, voltou, saiu). Só leitura.
+/** Atendentes: o status de agora e o que mudou hoje (entrou, pausou, voltou, saiu). Só leitura.
  *  O status sozinho pode não dizer que é pausa — o MOTIVO só vem no histórico (agent-hist.pauseReasonsId). Aqui vai o
  *  dado cru, enxuto; quem decide "está pausado" é o cockpit (agentes_neppo.js), que muda sem mexer nesta ponte.
  *  O histórico é pedido do mais novo para o mais velho e para quando passa da janela: se a Neppo ignorar o filtro de
@@ -339,6 +339,54 @@ async function sessoesJanela(c) {
 let cacheAg = { em: 0, v: null, voo: null }, cacheMot = { em: 0, v: null };
 const msDe = (v) => (typeof v === 'number' ? v : (v ? isoBr(v) : null));
 const lista = (r, oque) => { if (r.status >= 300 || !r.json || !Array.isArray(r.json.results)) throw new Error(`${oque}: HTTP ${r.status}`); return r.json.results; };
+/** O histórico de HOJE. São ~600 eventos por dia (a cada recarga do navegador a Neppo grava LOGOUT + LOGIN), então a 1ª
+ *  leitura pagina tudo e as seguintes param no último evento que já conheciam. */
+let hist = { dia: null, porId: new Map() };
+const campoTipos = (o, n) => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [k, v && typeof v === 'object' ? (n ? campoTipos(v, n - 1) : 'objeto') : v === null ? 'nulo' : typeof v]));
+async function lerHistorico(agentes) {
+  const dia = new Date(Date.now() - SP_MS).toISOString().slice(0, 10), desde = Date.parse(dia + 'T00:00:00-03:00');
+  if (hist.dia !== dia) hist = { dia, porId: new Map() };
+  const porLogin = new Map(agentes.filter((x) => x.login).map((x) => [String(x.login).toLowerCase(), x.id]));
+  const porUsuario = new Map(agentes.filter((x) => x.usuario).map((x) => [x.usuario, x.id])), ids = new Set(agentes.map((x) => x.id));
+  // o atendente do evento: o agente; sem ele, o usuário; sem ele, o login de quem gravou
+  const dono = (e) => {
+    const ag = e.agent && typeof e.agent === 'object' ? e.agent : null, us = e.user || (ag && ag.user) || null;
+    if (ag && ids.has(ag.id)) return ag.id;
+    if (e.agentId != null && ids.has(e.agentId)) return e.agentId;
+    for (const u of [us, ag]) if (u && typeof u === 'object') {
+      if (u.agent && ids.has(u.agent.id)) return u.agent.id;
+      if (porUsuario.has(u.id)) return porUsuario.get(u.id);
+      if (porLogin.has(String(u.userName || '').toLowerCase())) return porLogin.get(String(u.userName).toLowerCase());
+    }
+    return porLogin.get(String(e.updatedBy || e.createdBy || '').toLowerCase()) || null;
+  };
+  let ordenado = true, fim = false, eventosErro = null, campos = null;
+  const novos = new Map();
+  const pedir = (pg) => neppo('/chatapi/1.0/api/v2/agent-hist', Object.assign({ conditions: [{ key: 'createdAt', value: String(desde), operator: 'AFTER', logic: 'AND' }], page: pg, size: 50 },
+    ordenado ? { sort: true, sortColumn: 'createdAt', direction: 'DESC' } : {}));
+  try {
+    for (let pg = 0; pg < 40; pg++) {
+      let r = await pedir(pg);
+      if (pg === 0 && r.status >= 400) { ordenado = false; r = await pedir(pg); }   // sem aceitar ordenação
+      const l = lista(r, 'histórico dos atendentes');
+      if (pg === 0 && l[0]) campos = Object.assign(campoTipos(l[0], 1), { _gravadoPor: typeof l[0].updatedBy === 'string' ? l[0].updatedBy.slice(0, 40) : null });
+      let velhos = 0, conhecidos = 0;
+      for (const e of l) {
+        if (e.id != null && hist.porId.has(e.id)) { conhecidos++; continue; }
+        const em = msDe(e.createdAt);
+        if (em == null || em < desde) { velhos++; continue; }
+        const m = e.pauseReasonsId && typeof e.pauseReasonsId === 'object' ? e.pauseReasonsId : null;
+        novos.set(e.id, { id: e.id, agente: dono(e), em, status: e.status || null, mudanca: e.descriptionOfChange || null,
+          motivo: m ? m.value || null : null, motivoId: m ? m.id : (typeof e.pauseReasonsId === 'number' ? e.pauseReasonsId : null) });
+      }
+      if (l.length < 50 || (ordenado && (velhos || conhecidos)) || velhos + conhecidos === l.length) { fim = true; break; }
+    }
+    if (!fim) eventosErro = 'histórico longo demais: veio cortado';
+    else for (const [id, e] of novos) hist.porId.set(id, e);   // só guarda leitura inteira: uma cortada deixaria um buraco para sempre
+  } catch (e) { eventosErro = e.message; }
+  const todos = new Map([...hist.porId, ...novos]);
+  return { eventos: [...todos.values()].sort((x, y) => y.em - x.em || y.id - x.id), eventosErro, ordenado, campos };
+}
 async function lerAgentes() {
   const agentes = [];
   for (let pg = 0; pg < 10; pg++) {
@@ -347,41 +395,20 @@ async function lerAgentes() {
       // a Neppo ora devolve o agente com o usuário dentro, ora o usuário com o agente dentro
       const usuarioFora = x.agent && typeof x.agent === 'object';
       const ag = usuarioFora ? x.agent : x, us = usuarioFora ? x : (x.user && typeof x.user === 'object' ? x.user : {});
-      agentes.push({ id: ag.id, nome: us.displayName || us.name || us.userName || null, login: us.userName || null,
+      agentes.push({ id: ag.id, nome: us.displayName || us.name || us.userName || null, login: us.userName || null, usuario: us.id == null ? null : us.id,
         status: ag.status || null, pausado: typeof ag.paused === 'boolean' ? ag.paused : null,
         robo: ag.virtualAgent === true || us.typeUser === 'BOT', ativo: us.active !== false, atualizadoEm: msDe(ag.updatedAt) });
     }
     if (l.length < 50) break;
   }
-  const hoje = new Date(Date.now() - SP_MS).toISOString().slice(0, 10);
-  const desde = Date.parse(hoje + 'T00:00:00-03:00') - 86400000;
-  const eventos = []; let eventosErro = null, ordenado = true, fim = false;
-  const pedirHist = (pg) => neppo('/chatapi/1.0/api/v2/agent-hist', Object.assign({ conditions: [{ key: 'createdAt', value: String(desde), operator: 'AFTER', logic: 'AND' }], page: pg, size: 50 },
-    ordenado ? { sort: true, sortColumn: 'createdAt', direction: 'DESC' } : {}));
-  try {
-    for (let pg = 0; pg < 24; pg++) {
-      let r = await pedirHist(pg);
-      if (pg === 0 && r.status >= 400) { ordenado = false; r = await pedirHist(pg); }   // sem aceitar ordenação
-      const l = lista(r, 'histórico dos atendentes');
-      let velhos = 0;
-      for (const e of l) {
-        const em = msDe(e.createdAt);
-        if (em == null || em < desde - SP_MS) { velhos++; continue; }
-        const m = e.pauseReasonsId && typeof e.pauseReasonsId === 'object' ? e.pauseReasonsId : null;
-        eventos.push({ id: e.id, agente: e.agent && e.agent.id, em, status: e.status || null, mudanca: e.descriptionOfChange || null,
-          motivo: m ? m.value || null : null, motivoId: m ? m.id : (typeof e.pauseReasonsId === 'number' ? e.pauseReasonsId : null) });
-      }
-      if (l.length < 50 || velhos === l.length) { fim = true; break; }
-    }
-    if (!fim) eventosErro = 'histórico longo demais: veio cortado';
-  } catch (e) { eventosErro = e.message; }
+  const { eventos, eventosErro, ordenado, campos } = await lerHistorico(agentes);
   if (!cacheMot.v || Date.now() - cacheMot.em > 30 * 60000) {
     try {
       const l = lista(await neppo('/chatapi/1.0/api/v2/pause-reasons', { conditions: [], page: 0, size: 50 }), 'motivos de pausa');
       cacheMot = { em: Date.now(), v: l.map((m) => ({ id: m.id, nome: m.value || null, tempo: m.pauseTime == null ? null : m.pauseTime, controla: m.controlPauseTime === true, ativo: m.active !== false })) };
     } catch (_) { /* sem os motivos a tela só não mostra o limite */ }
   }
-  return { em: Date.now(), agentes, eventos, eventosErro, ordenado, motivos: cacheMot.v || [] };
+  return { em: Date.now(), agentes, eventos, eventosErro, ordenado, campos, motivos: cacheMot.v || [] };
 }
 function agentes() {
   if (cacheAg.v && Date.now() - cacheAg.em < 20000) return Promise.resolve(cacheAg.v);

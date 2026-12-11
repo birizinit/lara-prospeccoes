@@ -48,8 +48,11 @@ const fake = http.createServer((req, res) => {
       if (st.semOrdem && c.sort) return j(500, {});
       const agora = Date.now();
       // 70 eventos, um por minuto para trás; depois, coisa velha (a Neppo ignorando o filtro de data)
-      const ev = Array.from({ length: 400 }, (_, i) => ({ id: 9000 - i, agent: { id: i % 5 }, createdAt: i < 70 ? new Date(agora - i * 60000 - 3 * 3600000).toISOString().slice(0, 19) : '2024-01-01T10:00:00',
-        status: 'ONLINE', descriptionOfChange: i === 0 ? 'PAUSE' : 'LOGIN', pauseReasonsId: i === 0 ? { id: 2, value: 'Almoço (1h)' } : null }));
+      const dono = (i) => [{ agent: { id: 2 } }, { agent: null, user: { id: 501 } }, { agent: { id: 500, userName: 'x', agent: { id: 0 } } }, { agent: null, updatedBy: 'Agente.8' }, { agent: null, updatedBy: 'ninguem' }][i % 5];
+      st.base = st.base || agora;
+      const novo = st.eventoNovo ? [{ id: 9001, agent: { id: 2 }, createdAt: new Date(agora - 3 * 3600000).toISOString().slice(0, 19), status: 'ONLINE', descriptionOfChange: 'CHANGE_STATUS', pauseReasonsId: null }] : [];
+      const ev = novo.concat(Array.from({ length: 400 }, (_, i) => Object.assign(dono(i), { id: 9000 - i, createdAt: i < 70 ? new Date(st.base - i * 1000 - 3 * 3600000).toISOString().slice(0, 19) : '2024-01-01T10:00:00',
+        status: 'ONLINE', descriptionOfChange: i === 0 ? 'PAUSE' : 'LOGIN', pauseReasonsId: i === 0 ? { id: 2, value: 'Almoço (1h)' } : null })));
       return j(200, { results: ev.slice(c.page * 50, c.page * 50 + 50) });
     }
     if (req.url === '/chatapi/1.0/api/v2/pause-reasons') { st.mot++; return j(200, { results: [{ id: 2, value: 'Almoço (1h)', pauseTime: 60, controlPauseTime: true, active: true }] }); }
@@ -200,17 +203,22 @@ const fake = http.createServer((req, res) => {
     ok(a1.j.agentes[1].id === 1 && a1.j.agentes[1].nome === 'AGENTE 1' && a1.j.agentes[1].pausado === true, 'agentes: formato virado (agente dentro do usuário) e o paused', a1.j.agentes[1]);
     ok(a1.j.agentes[3].ativo === false && a1.j.agentes[4].robo === true, 'agentes: inativo e robô marcados', a1.j.agentes.slice(3, 5));
     ok(!/segredo/.test(JSON.stringify(a1.j)), 'agentes: senha e e-mail do atendente NÃO saem');
-    ok(a1.j.eventos.length === 70 && st.hist.length === 3 && st.hist.every((h) => h.sort), 'agentes: histórico para quando a data passa da janela (3 páginas, não 8)', [a1.j.eventos.length, st.hist.length]);
+    ok(a1.j.eventos.length === 70 && st.hist.length === 2 && st.hist.every((h) => h.sort), 'agentes: histórico para quando a data passa de hoje (2 páginas, não 8)', [a1.j.eventos.length, st.hist.length]);
     ok(st.hist[0].cond.operator === 'AFTER' && /^\d{13}$/.test(st.hist[0].cond.value), 'agentes: filtro de data em epoch ms', st.hist[0]);
     ok(a1.j.eventos[0].motivo === 'Almoço (1h)' && a1.j.eventos[0].mudanca === 'PAUSE' && Math.abs(a1.j.eventos[0].em - Date.now()) < 120000, 'agentes: o motivo e a hora (sem fuso = Brasília)', a1.j.eventos[0]);
+    ok(a1.j.eventos.slice(0, 5).map((e) => e.agente).join() === '2,1,0,8,', 'agentes: acha o dono do evento pelo agente, pelo usuário ou pelo login; sem dono fica vazio', a1.j.eventos.slice(0, 5).map((e) => e.agente));
+    ok(a1.j.campos && a1.j.campos.status === 'string' && !/Almo/.test(JSON.stringify(a1.j.campos)), 'agentes: diz o formato do evento sem dado', a1.j.campos);
     ok(a1.j.motivos.length === 1 && a1.j.motivos[0].tempo === 60 && a1.j.motivos[0].controla === true && a1.j.eventosErro === null, 'agentes: motivos de pausa', a1.j.motivos);
     await req('GET', '/agentes');
     ok(st.agPag.length === 2 && st.mot === 1 && a2.s === 200 && st.tokens === tb0, 'agentes: guarda 20 s e não pede token novo');
     const agoraReal = Date.now; let soma = 0; Date.now = () => agoraReal() + soma;
-    soma = 25000; st.semOrdem = true; st.hist.length = 0;
+    soma = 22000; st.hist.length = 0; st.eventoNovo = true;
+    const a22 = await req('GET', '/agentes');
+    ok(st.hist.length === 1 && a22.j.eventos.length === 71 && a22.j.eventos[0].id === 9001, 'agentes: a 2ª leitura só busca o que é novo (1 página) e mantém o resto', [st.hist.length, a22.j.eventos.length]);
+    soma = 45000; st.semOrdem = true; st.hist.length = 0;
     const a3 = await req('GET', '/agentes');
-    ok(a3.j.ordenado === false && a3.j.eventos.length >= 69 && !st.hist[1].sort, 'agentes: se a Neppo recusar a ordenação, lê sem ela', [a3.j.ordenado, a3.j.eventos.length]);
-    soma = 50000; st.histFora = true;
+    ok(a3.j.ordenado === false && a3.j.eventos.length === 71 && !st.hist[1].sort, 'agentes: se a Neppo recusar a ordenação, lê sem ela', [a3.j.ordenado, a3.j.eventos.length]);
+    soma = 70000; st.histFora = true;
     const a4 = await req('GET', '/agentes');
     ok(a4.s === 200 && a4.j.agentes.length === 53 && /500/.test(a4.j.eventosErro), 'agentes: histórico fora do ar não derruba a lista, e a resposta diz', a4.j.eventosErro);
     Date.now = agoraReal;
