@@ -8,7 +8,7 @@ const path = require('path');
 let oks = 0, falhas = 0;
 const ok = (c, m, x) => { if (c) { oks++; console.log('  ok  ' + m); } else { falhas++; console.log('  FALHA  ' + m + (x !== undefined ? ' → ' + JSON.stringify(x).slice(0, 300) : '')); } };
 
-const st = { tokens: 0, envios: [], derrubar: false, paginas: [], likes: [], janelas: [], contagens: [], ignorarFiltro: false };
+const st = { tokens: 0, envios: [], derrubar: false, paginas: [], likes: [], janelas: [], contagens: [], ignorarFiltro: false, agPag: [], hist: [], mot: 0, semOrdem: false, histFora: false };
 const TEMPLATES = Array.from({ length: 60 }, (_, i) => ({ id: i + 60, elementName: 'tpl_' + (i + 60), nameSpace: 'ns', template: 'Olá ' + (i + 60), parameterCount: i + 60 === 99 ? 2 : 0 }));
 TEMPLATES[50] = { id: 110, elementName: 'fixo_lara', nameSpace: 'ns-lar', template: 'Oi! Vi sua empresa no Google…', parameterCount: 0 };
 const fake = http.createServer((req, res) => {
@@ -34,6 +34,25 @@ const fake = http.createServer((req, res) => {
       const id = Number(c.conditions[0].value);
       return j(200, { results: [{ id, status: id === 901 ? 'LIDA' : 'ERRO', description: id === 901 ? null : '131049 - not delivered', sessionId: id === 901 ? 555 : null, sentAt: '2026-10-07T10:00:00', updatedAt: '2026-10-07T10:05:00' }] });
     }
+    // ---- atendentes e histórico de pausa (página Agentes pausados)
+    if (req.url === '/chatapi/1.0/api/v2/agent') {
+      st.agPag.push(c.page);
+      const us = (i) => ({ id: 500 + i, displayName: 'AGENTE ' + i, userName: 'agente.' + i, typeUser: 'AGENT', active: i !== 3, email: 'segredo@x', password: 'segredo' });
+      const todos = Array.from({ length: 53 }, (_, i) => (i === 1 ? Object.assign(us(1), { agent: { id: 1, status: 'ONLINE', paused: true } })
+        : { id: i, status: i % 2 ? 'ONLINE' : 'OFFLINE', virtualAgent: i === 4, passwordAttendance: 'segredo', user: us(i) }));
+      return j(200, { results: todos.slice(c.page * 50, c.page * 50 + 50) });
+    }
+    if (req.url === '/chatapi/1.0/api/v2/agent-hist') {
+      st.hist.push({ page: c.page, sort: c.sort === true, cond: c.conditions[0] });
+      if (st.histFora) return j(500, {});
+      if (st.semOrdem && c.sort) return j(500, {});
+      const agora = Date.now();
+      // 70 eventos, um por minuto para trás; depois, coisa velha (a Neppo ignorando o filtro de data)
+      const ev = Array.from({ length: 400 }, (_, i) => ({ id: 9000 - i, agent: { id: i % 5 }, createdAt: i < 70 ? new Date(agora - i * 60000 - 3 * 3600000).toISOString().slice(0, 19) : '2024-01-01T10:00:00',
+        status: 'ONLINE', descriptionOfChange: i === 0 ? 'PAUSE' : 'LOGIN', pauseReasonsId: i === 0 ? { id: 2, value: 'Almoço (1h)' } : null }));
+      return j(200, { results: ev.slice(c.page * 50, c.page * 50 + 50) });
+    }
+    if (req.url === '/chatapi/1.0/api/v2/pause-reasons') { st.mot++; return j(200, { results: [{ id: 2, value: 'Almoço (1h)', pauseTime: 60, controlPauseTime: true, active: true }] }); }
     if (req.url === '/chatapi/1.0/api/v2/user-session/count') { st.contagens.push(c.conditions); return j(200, 120); }
     if (req.url === '/chatapi/1.0/api/v2/user-session' && c.conditions[0].key === 'createdAt') {
       st.janelas.push({ conds: c.conditions, page: c.page, size: c.size });
@@ -171,6 +190,30 @@ const fake = http.createServer((req, res) => {
     ok((await req('POST', '/teste-texto', { telefone: '5511940144886', texto: '', modo: 'direct' })).j.ok === false, 'teste-texto: texto vazio é recusado');
     ok((await req('POST', '/teste-texto', { telefone: '5511940144886', texto: 'oi', modo: 'x' })).j.ok === false, 'teste-texto: modo desconhecido é recusado');
     ok((await req('POST', '/teste-texto', { telefone: '5511940144886', texto: 'oi', modo: 'direct' }, false)).s === 401, 'teste-texto: sem a chave, 401');
+
+    // ---- atendentes (página Agentes pausados do Aeroporto de Oportunidades) ----
+    ok((await req('GET', '/agentes', null, false)).s === 401, 'agentes: sem a chave, 401');
+    const tb0 = st.tokens;
+    const [a1, a2] = await Promise.all([req('GET', '/agentes'), req('GET', '/agentes')]);
+    ok(a1.s === 200 && a1.j.agentes.length === 53 && st.agPag.join() === '0,1', 'agentes: pagina de 50 em 50, e dois pedidos juntos fazem UMA leitura', [a1.j.agentes && a1.j.agentes.length, st.agPag]);
+    ok(a1.j.agentes[0].nome === 'AGENTE 0' && a1.j.agentes[0].status === 'OFFLINE' && a1.j.agentes[0].pausado === null, 'agentes: nome vem do usuário dentro do agente', a1.j.agentes[0]);
+    ok(a1.j.agentes[1].id === 1 && a1.j.agentes[1].nome === 'AGENTE 1' && a1.j.agentes[1].pausado === true, 'agentes: formato virado (agente dentro do usuário) e o paused', a1.j.agentes[1]);
+    ok(a1.j.agentes[3].ativo === false && a1.j.agentes[4].robo === true, 'agentes: inativo e robô marcados', a1.j.agentes.slice(3, 5));
+    ok(!/segredo/.test(JSON.stringify(a1.j)), 'agentes: senha e e-mail do atendente NÃO saem');
+    ok(a1.j.eventos.length === 70 && st.hist.length === 3 && st.hist.every((h) => h.sort), 'agentes: histórico para quando a data passa da janela (3 páginas, não 8)', [a1.j.eventos.length, st.hist.length]);
+    ok(st.hist[0].cond.operator === 'AFTER' && /^\d{13}$/.test(st.hist[0].cond.value), 'agentes: filtro de data em epoch ms', st.hist[0]);
+    ok(a1.j.eventos[0].motivo === 'Almoço (1h)' && a1.j.eventos[0].mudanca === 'PAUSE' && Math.abs(a1.j.eventos[0].em - Date.now()) < 120000, 'agentes: o motivo e a hora (sem fuso = Brasília)', a1.j.eventos[0]);
+    ok(a1.j.motivos.length === 1 && a1.j.motivos[0].tempo === 60 && a1.j.motivos[0].controla === true && a1.j.eventosErro === null, 'agentes: motivos de pausa', a1.j.motivos);
+    await req('GET', '/agentes');
+    ok(st.agPag.length === 2 && st.mot === 1 && a2.s === 200 && st.tokens === tb0, 'agentes: guarda 20 s e não pede token novo');
+    const agoraReal = Date.now; let soma = 0; Date.now = () => agoraReal() + soma;
+    soma = 25000; st.semOrdem = true; st.hist.length = 0;
+    const a3 = await req('GET', '/agentes');
+    ok(a3.j.ordenado === false && a3.j.eventos.length >= 69 && !st.hist[1].sort, 'agentes: se a Neppo recusar a ordenação, lê sem ela', [a3.j.ordenado, a3.j.eventos.length]);
+    soma = 50000; st.histFora = true;
+    const a4 = await req('GET', '/agentes');
+    ok(a4.s === 200 && a4.j.agentes.length === 53 && /500/.test(a4.j.eventosErro), 'agentes: histórico fora do ar não derruba a lista, e a resposta diz', a4.j.eventosErro);
+    Date.now = agoraReal;
 
     ok((await req('GET', '/nada')).s === 404, 'rota inexistente: 404');
   } catch (e2) { falhas++; console.log('  ERRO  ' + e2.stack); }
