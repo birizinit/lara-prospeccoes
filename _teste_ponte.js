@@ -8,7 +8,7 @@ const path = require('path');
 let oks = 0, falhas = 0;
 const ok = (c, m, x) => { if (c) { oks++; console.log('  ok  ' + m); } else { falhas++; console.log('  FALHA  ' + m + (x !== undefined ? ' → ' + JSON.stringify(x).slice(0, 300) : '')); } };
 
-const st = { tokens: 0, envios: [], derrubar: false, paginas: [], likes: [], janelas: [], contagens: [], ignorarFiltro: false, agPag: [], hist: [], mot: 0, semOrdem: false, histFora: false };
+const st = { salvas: [], sessDb: {}, comTeste: false, tokens: 0, envios: [], derrubar: false, paginas: [], likes: [], janelas: [], contagens: [], ignorarFiltro: false, agPag: [], hist: [], mot: 0, semOrdem: false, histFora: false };
 const TEMPLATES = Array.from({ length: 60 }, (_, i) => ({ id: i + 60, elementName: 'tpl_' + (i + 60), nameSpace: 'ns', template: 'Olá ' + (i + 60), parameterCount: i + 60 === 99 ? 2 : 0 }));
 TEMPLATES[50] = { id: 110, elementName: 'fixo_lara', nameSpace: 'ns-lar', template: 'Oi! Vi sua empresa no Google…', parameterCount: 0 };
 const fake = http.createServer((req, res) => {
@@ -57,6 +57,10 @@ const fake = http.createServer((req, res) => {
     }
     if (req.url === '/chatapi/1.0/api/v2/pause-reasons') { st.mot++; return j(200, { results: [{ id: 2, value: 'Almoço (1h)', pauseTime: 60, controlPauseTime: true, active: true }] }); }
     if (req.url === '/chatapi/1.0/api/v2/user-session/count') { st.contagens.push(c.conditions); return j(200, 120); }
+    if (req.url === '/chatapi/1.0/api/v2/user-session/save') { st.salvas.push(c); st.sessDb[c.id] = c; return j(200, c); }
+    if (req.url === '/chatapi/1.0/api/v2/user-session' && c.conditions[0].key === 'id' && st.sessDb[c.conditions[0].value]) {
+      return j(200, { results: [JSON.parse(JSON.stringify(st.sessDb[c.conditions[0].value]))] });
+    }
     if (req.url === '/chatapi/1.0/api/v2/user-session' && c.conditions[0].key === 'createdAt') {
       st.janelas.push({ conds: c.conditions, page: c.page, size: c.size });
       const desde = Number(c.conditions[0].value), ate = Number(c.conditions[1].value);
@@ -70,6 +74,7 @@ const fake = http.createServer((req, res) => {
           groupConf: { name: i % 2 ? 'Equipe Revenda' : 'Equipe Final' }, channel: 'WHATSAPP', directMessageId: i === 5 ? 99 : null, onlyBot: i % 3 === 0,
           user: i === 7 ? { userName: 'whatsapp_5531999990007', name: 'Cliente Sete' } : { phone: '+55 (11) 9' + String(80000000 + i), name: 'Cliente ' + i } };
       });
+      if (st.comTeste) todas.unshift(...Object.values(st.sessDb).filter((x) => x.createdAt));
       return j(200, { results: todas.slice(c.page * 50, c.page * 50 + 50) });
     }
     if (req.url === '/chatapi/1.0/api/v2/user-session') {
@@ -193,6 +198,51 @@ const fake = http.createServer((req, res) => {
     ok((await req('POST', '/teste-texto', { telefone: '5511940144886', texto: '', modo: 'direct' })).j.ok === false, 'teste-texto: texto vazio é recusado');
     ok((await req('POST', '/teste-texto', { telefone: '5511940144886', texto: 'oi', modo: 'x' })).j.ok === false, 'teste-texto: modo desconhecido é recusado');
     ok((await req('POST', '/teste-texto', { telefone: '5511940144886', texto: 'oi', modo: 'direct' }, false)).s === 401, 'teste-texto: sem a chave, 401');
+
+    // 18/12: rota de TESTE "devolver ao robô" — só o telefone liberado; guarda o original e restaura
+    const agora = new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 19);
+    const priscilla = { id: 9, userName: 'priscilla.caetano', displayName: 'Priscilla Caetano', email: 'segredo@x' };
+    st.sessDb = {
+      8001: { id: 8001, protocol: 'WA8001', status: 'OPEN', onlyBot: false, agent: priscilla, lastAgent: 'priscilla.caetano', groupConf: { id: 5, name: 'Equipe Final' }, createdAt: agora, user: { phone: '+55 (11) 94014-4886', name: 'Gabriel' } },
+      8002: { id: 8002, protocol: 'WA8002', status: 'OPEN', onlyBot: true, agent: { id: 77, userName: 'Lar Plásticos - V50@botserver', password: 'segredo' }, groupConf: { id: 1, name: 'Lar Plasticos WhatsApp' }, createdAt: agora, user: { phone: '5511988887777' } },
+      8003: { id: 8003, protocol: 'WA8003', status: 'OPEN', onlyBot: false, agent: priscilla, groupConf: { id: 5, name: 'Equipe Final' }, createdAt: agora, user: { phone: '5511977776666' } },
+      8004: { id: 8004, protocol: 'WA8004', status: 'CLOSED', onlyBot: false, agent: priscilla, groupConf: { id: 5, name: 'Equipe Final' }, user: { phone: '5511940144886' } },
+    };
+    st.comTeste = true;
+    const ts = (corpo, chave) => req('POST', '/teste-sessao', corpo, chave);
+    ok((await ts({ acao: 'ler', telefone: '5511940144886' }, false)).s === 401, 'teste-sessao: sem a chave, 401');
+    ok((await ts({ acao: 'ler', telefone: '5511977776666' })).j.erro === 'telefone fora da lista de teste', 'teste-sessao: telefone fora da lista é recusado');
+    const ls = await ts({ acao: 'ler', telefone: '5511940144886' });
+    ok(ls.j.ok && ls.j.itens.length === 1 && ls.j.itens[0].id === 8001 && ls.j.itens[0].atendente === 'priscilla.caetano', 'teste-sessao: ler traz só as sessões do telefone de teste', ls.j);
+    const md = await ts({ acao: 'molde' });
+    ok(md.j.ok && md.j.robo.userName === 'Lar Plásticos - V50@botserver' && md.j.grupo.id === 1 && !/segredo/.test(JSON.stringify(md.j)), 'teste-sessao: molde acha o robô e o grupo dele, sem senha', md.j);
+    ok((await ts({ acao: 'robo', telefone: '5511940144886', sessionId: 8001 })).j.ok === false && st.salvas.length === 0, 'teste-sessao: sem variante, não salva nada');
+    const outro = await ts({ acao: 'robo', telefone: '5511940144886', sessionId: 8003, variante: 'A' });
+    ok(outro.j.erro === 'a sessão não é deste telefone' && st.salvas.length === 0, 'teste-sessao: sessão de OUTRO telefone é recusada sem salvar', outro.j);
+    ok((await ts({ acao: 'robo', telefone: '5511940144886', sessionId: 8004, variante: 'A' })).j.erro === 'a sessão já está encerrada' && st.salvas.length === 0, 'teste-sessao: sessão encerrada é recusada');
+    ok((await ts({ acao: 'robo', telefone: '5511940144886', sessionId: '1 or 1', variante: 'A' })).j.erro === 'sessionId inválido', 'teste-sessao: id inválido é recusado');
+    const ra = await ts({ acao: 'robo', telefone: '5511940144886', sessionId: 8001, variante: 'A' });
+    ok(ra.j.ok && st.salvas.length === 1 && st.salvas[0].id === 8001 && st.salvas[0].onlyBot === true && st.salvas[0].agent.userName === 'priscilla.caetano',
+      'teste-sessao A: salva a sessão inteira só com o "só robô" ligado', st.salvas[0]);
+    ok(ra.j.antes.soRobo === false && ra.j.depois.soRobo === true, 'teste-sessao A: mostra antes e depois', [ra.j.antes, ra.j.depois]);
+    const arq = path.join(dados, 'teste_sessao_8001.json');
+    ok(fs.existsSync(arq) && JSON.parse(fs.readFileSync(arq, 'utf8')).sessao.onlyBot === false, 'teste-sessao: guarda a sessão como estava antes');
+    const rb = await ts({ acao: 'robo', telefone: '5511940144886', sessionId: 8001, variante: 'B' });
+    const sb = st.salvas[1];
+    ok(rb.j.ok && sb.onlyBot === true && sb.agent.userName === 'Lar Plásticos - V50@botserver' && sb.groupConf.id === 1 && sb.status === 'OPEN',
+      'teste-sessao B: robô como atendente e grupo do robô', sb);
+    ok(JSON.parse(fs.readFileSync(arq, 'utf8')).sessao.agent.userName === 'priscilla.caetano', 'teste-sessao: a 2ª tentativa NÃO sobrescreve o original guardado');
+    const rc = await ts({ acao: 'robo', telefone: '5511940144886', sessionId: 8001, variante: 'C' });
+    ok(rc.j.ok && st.salvas[2].agent === null && st.salvas[2].onlyBot === true, 'teste-sessao C: só robô e sem atendente', st.salvas[2]);
+    const rs = await ts({ acao: 'restaurar', telefone: '5511940144886', sessionId: 8001 });
+    const sr = st.salvas[3];
+    ok(rs.j.ok && sr.onlyBot === false && sr.agent.userName === 'priscilla.caetano' && sr.groupConf.id === 5 && rs.j.depois.atendente === 'priscilla.caetano',
+      'teste-sessao: restaurar salva de volta a sessão original', rs.j);
+    ok(!fs.existsSync(arq) && fs.readdirSync(dados).some((f) => /^teste_sessao_8001\.restaurado-\d+\.json$/.test(f)), 'teste-sessao: depois de restaurar, o arquivo guardado é renomeado');
+    ok((await ts({ acao: 'restaurar', telefone: '5511940144886', sessionId: 8001 })).j.erro === 'não há sessão guardada para restaurar' && st.salvas.length === 4,
+      'teste-sessao: restaurar de novo não salva nada');
+    ok((await ts({ acao: 'x', telefone: '5511940144886', sessionId: 8001 })).j.ok === false, 'teste-sessao: ação desconhecida é recusada');
+    st.comTeste = false;
 
     // ---- atendentes (página Agentes pausados do Aeroporto de Oportunidades) ----
     ok((await req('GET', '/agentes', null, false)).s === 401, 'agentes: sem a chave, 401');

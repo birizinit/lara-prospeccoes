@@ -18,6 +18,7 @@
  *   GET  /agentes             → { agentes, eventos, motivos } — status de cada atendente e o histórico de entrada/pausa/saída
  *                               de hoje (página "Agentes pausados" do Aeroporto de Oportunidades), só leitura, cache 20 s
  *   POST /conversa            → { sessionId } → a conversa inteira do protocolo (cliente, atendente, bot), só leitura
+ *   POST /teste-sessao        → TESTE (só PONTE_TESTE_FONES): ler / molde / robo (devolve ao robô) / restaurar uma sessão
  *
  * ⚠️ A Neppo emite UM token por credencial: outro consumidor que peça token invalida o nosso.
  * No 401 descarta o cache e tenta UMA vez (lição de 01/09 — a Lara ficava 1 h muda).
@@ -199,6 +200,111 @@ function textoMsg(m) {
 
 /** Sessões (o atendimento que nasce quando o prospect RESPONDE): protocolo e quem assumiu. Só leitura.
  *  ⚠️ `IN` com vários valores falha em silêncio na Neppo → uma consulta por id (teto 60). */
+/* 18/12/2026: TESTE — devolver ao robô uma conversa que está com um atendente (a ideia: atendente pausou,
+ * a IA segura o lead). A Neppo não tem rota oficial para isso; o candidato é o user-session/save com o
+ * "só robô" (onlyBot). SÓ o telefone de PONTE_TESTE_FONES; guarda a sessão como estava antes de mexer.
+ * POST /teste-sessao
+ *   { acao:'ler', telefone }                              → as sessões do telefone nos últimos 3 dias
+ *   { acao:'molde' }                                      → o atendente-robô e o grupo de uma conversa com o robô agora
+ *   { acao:'robo', telefone, sessionId, variante }        → A: só liga o onlyBot · B: onlyBot + robô como atendente + grupo do
+ *                                                           robô · C: onlyBot + sem atendente
+ *   { acao:'restaurar', telefone, sessionId }             → salva de volta a sessão guardada
+ */
+const SEGREDO = /^(password|passwordAttendance|email|cpf|birthDate|phone|usingMFA|bsuid)$/;
+const semSegredo = (o) => (o && typeof o === 'object' ? Object.fromEntries(Object.entries(o).filter(([k]) => !SEGREDO.test(k))) : o);
+const resumoSessao = (s) => {
+  const ag = s.agent && typeof s.agent === 'object' ? (s.agent.userName || s.agent.displayName || s.agent.name) : null;
+  return { id: s.id, protocolo: s.protocol || s.customProtocol || null, status: s.status || null, soRobo: s.onlyBot === true,
+    atendente: ag, ultimoAtendente: typeof s.lastAgent === 'string' ? s.lastAgent : null,
+    grupo: (s.groupConf && s.groupConf.name) || null, grupoId: (s.groupConf && s.groupConf.id) || null,
+    criadoEm: s.createdAt || null, atendidoEm: s.attendedAt || null, atualizadoEm: s.updatedAt || null,
+    atualizadoPor: s.updatedBy || null, encerradoEm: s.closedAt || null };
+};
+const fonesTeste = () => String(process.env.PONTE_TESTE_FONES || '5511940144886').split(',').map((x) => x.replace(/\D/g, '')).filter(Boolean);
+const arqGuardado = (id) => path.join(DATA_DIR, `teste_sessao_${id}.json`);
+
+async function sessaoPorId(id) {
+  const r = await neppo('/chatapi/1.0/api/v2/user-session', { conditions: [{ key: 'id', value: String(id), operator: 'EQNUM', logic: 'AND' }], page: 0, size: 2 });
+  if (r.status >= 300) throw new Error(`sessão: HTTP ${r.status}`);
+  return ((r.json && r.json.results) || [])[0] || null;
+}
+
+async function sessoesRecentes(horas, maxPaginas) {
+  const ate = Date.now() + 3600000, desde = ate - horas * 3600000;
+  const conditions = [{ key: 'createdAt', value: String(desde), operator: 'AFTER', logic: 'AND' },
+    { key: 'createdAt', value: String(ate), operator: 'BEFORE', logic: 'AND' }];
+  const todas = [];
+  for (let pg = 0; pg < maxPaginas; pg++) {
+    const r = await neppo('/chatapi/1.0/api/v2/user-session', { conditions, page: pg, size: 50 });
+    if (r.status >= 300) throw new Error(`sessões recentes: HTTP ${r.status}`);
+    const parte = (r.json && r.json.results) || [];
+    todas.push(...parte);
+    if (parte.length < 50) break;
+  }
+  return todas;
+}
+
+// a conversa que está com o robô agora: o "atendente" é o usuário do robô (…@botserver)
+async function moldeRobo() {
+  const lista = (await sessoesRecentes(12, 10)).filter((s) => s.status === 'OPEN' && s.onlyBot === true &&
+    s.agent && typeof s.agent === 'object' && /@botserver$/.test(String(s.agent.userName || '')) && s.groupConf);
+  lista.sort((a, b) => (isoBr(b.createdAt) || 0) - (isoBr(a.createdAt) || 0));
+  const s = lista[0];
+  return s ? { agent: s.agent, groupConf: s.groupConf, sessaoModelo: s.id } : null;
+}
+
+async function testeSessao(c) {
+  const acao = String(c.acao || '');
+  if (acao === 'molde') {
+    const m = await moldeRobo();
+    if (!m) return { ok: false, erro: 'nenhuma conversa com o robô aberta nas últimas 12 horas' };
+    return { ok: true, robo: semSegredo(m.agent), grupo: { id: m.groupConf.id, name: m.groupConf.name }, sessaoModelo: m.sessaoModelo };
+  }
+  const fone = String(c.telefone || '').replace(/\D/g, '');
+  if (!fonesTeste().includes(fone)) return { ok: false, erro: 'telefone fora da lista de teste' };
+  const doTelefone = (s) => String(foneDe(s && s.user) || '').endsWith(fone.slice(-8));
+  if (acao === 'ler') {
+    const minhas = (await sessoesRecentes(72, 30)).filter(doTelefone);
+    return { ok: true, itens: minhas.map(resumoSessao) };
+  }
+  if (!/^\d+$/.test(String(c.sessionId || ''))) return { ok: false, erro: 'sessionId inválido' };
+  const id = String(c.sessionId);
+  const s = await sessaoPorId(id);
+  if (!s) return { ok: false, erro: 'sessão não encontrada' };
+  if (!doTelefone(s)) return { ok: false, erro: 'a sessão não é deste telefone' };
+
+  if (acao === 'robo') {
+    const variante = String(c.variante || '').toUpperCase();
+    if (!['A', 'B', 'C'].includes(variante)) return { ok: false, erro: "variante: 'A', 'B' ou 'C'" };
+    if (s.status === 'CLOSED') return { ok: false, erro: 'a sessão já está encerrada' };
+    // guarda UMA vez: a 2ª tentativa não pode sobrescrever o original com um estado já mexido
+    if (!fs.existsSync(arqGuardado(id))) fs.writeFileSync(arqGuardado(id), JSON.stringify({ guardadoEm: new Date().toISOString(), sessao: s }));
+    const novo = JSON.parse(JSON.stringify(s));
+    novo.onlyBot = true;
+    if (variante === 'B') {
+      const m = await moldeRobo();
+      if (!m) return { ok: false, erro: 'sem conversa com o robô para copiar o atendente-robô e o grupo' };
+      novo.agent = m.agent; novo.groupConf = m.groupConf; novo.status = 'OPEN';
+    }
+    if (variante === 'C') novo.agent = null;
+    const r = await neppo('/chatapi/1.0/api/v2/user-session/save', novo);
+    const depois = await sessaoPorId(id);
+    return { ok: r.status >= 200 && r.status < 300, http: r.status, variante, antes: resumoSessao(s),
+      depois: depois ? resumoSessao(depois) : null, corpo: String(r.texto || '').slice(0, 600) };
+  }
+  if (acao === 'restaurar') {
+    let g;
+    try { g = JSON.parse(fs.readFileSync(arqGuardado(id), 'utf8')); } catch (_) { return { ok: false, erro: 'não há sessão guardada para restaurar' }; }
+    const r = await neppo('/chatapi/1.0/api/v2/user-session/save', g.sessao);
+    const depois = await sessaoPorId(id);
+    const ok = r.status >= 200 && r.status < 300;
+    if (ok) fs.renameSync(arqGuardado(id), arqGuardado(id).replace(/\.json$/, `.restaurado-${Date.now()}.json`));
+    return { ok, http: r.status, guardadoEm: g.guardadoEm, antes: resumoSessao(s), depois: depois ? resumoSessao(depois) : null,
+      corpo: String(r.texto || '').slice(0, 600) };
+  }
+  return { ok: false, erro: "acao: 'ler', 'molde', 'robo' ou 'restaurar'" };
+}
+
 async function sessoes(ids) {
   const out = [];
   for (const id of (Array.isArray(ids) ? ids : []).slice(0, 60)) {
@@ -443,6 +549,7 @@ const srv = http.createServer(async (req, res) => {
       return enviarJson(200, { itens: (await templates(u.searchParams.get('forcar') === '1')).map(resumoTpl) });
     }
     if (req.method === 'POST' && u.pathname === '/enviar') return enviarJson(200, await enviar(await corpoJson(req)));
+    if (req.method === 'POST' && u.pathname === '/teste-sessao') return enviarJson(200, await testeSessao(await corpoJson(req)));
     if (req.method === 'POST' && u.pathname === '/teste-texto') return enviarJson(200, await testeTexto(await corpoJson(req)));
     if (req.method === 'POST' && u.pathname === '/status') return enviarJson(200, { itens: await status((await corpoJson(req)).ids) });
     if (req.method === 'POST' && u.pathname === '/mensagens') return enviarJson(200, { itens: await mensagens((await corpoJson(req)).sessionId) });
