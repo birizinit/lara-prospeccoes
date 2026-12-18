@@ -18,6 +18,7 @@
  *   GET  /agentes             → { agentes, eventos, motivos } — status de cada atendente e o histórico de entrada/pausa/saída
  *                               de hoje (página "Agentes pausados" do Aeroporto de Oportunidades), só leitura, cache 20 s
  *   POST /conversa            → { sessionId } → a conversa inteira do protocolo (cliente, atendente, bot), só leitura
+ *   GET  /config-atendimento  → grupos (inatividade, transferência na pausa), motivos de pausa e robôs, só leitura
  *   POST /teste-sessao        → TESTE (só PONTE_TESTE_FONES): ler / molde / robo (devolve ao robô) / restaurar uma sessão
  *
  * ⚠️ A Neppo emite UM token por credencial: outro consumidor que peça token invalida o nosso.
@@ -305,6 +306,40 @@ async function testeSessao(c) {
   return { ok: false, erro: "acao: 'ler', 'molde', 'robo' ou 'restaurar'" };
 }
 
+/* 18/12/2026: a configuração de atendimento da Neppo (grupos, motivos de pausa, robôs), SÓ LEITURA, sem dado pessoal:
+ * o usuário dentro do grupo (atendente padrão, final, de inatividade) sai só com id/login/tipo. Para ver se a Neppo
+ * tem jeito oficial de tirar a conversa do atendente que pausou. */
+const pessoaCurta = (u) => (u && typeof u === 'object' ? { id: u.id, userName: u.userName || null, typeUser: u.typeUser || null } : u);
+async function listarTudo(rota, maxPaginas) {
+  const out = [];
+  for (let pg = 0; pg < maxPaginas; pg++) {
+    const r = await neppo(rota, { conditions: [], page: pg, size: 50 });
+    if (r.status >= 300) throw new Error(`${rota}: HTTP ${r.status}`);
+    const parte = (r.json && r.json.results) || [];
+    out.push(...parte);
+    if (parte.length < 50) break;
+  }
+  return out;
+}
+async function configAtendimento() {
+  const grupos = (await listarTudo('/chatapi/1.0/api/v2/groups', 10)).map((g) => {
+    const o = {};
+    for (const [k, v] of Object.entries(g)) {
+      if (['defaultAgent', 'finalAgent', 'inactivityAgent', 'updatedBy', 'createdBy'].includes(k)) o[k] = pessoaCurta(v);
+      else if (v && typeof v === 'object' && !Array.isArray(v)) o[k] = { id: v.id, name: v.name || v.value || null };
+      else o[k] = v;
+    }
+    return o;
+  });
+  let motivos = null, robos = null, erros = {};
+  try { motivos = await listarTudo('/chatapi/1.0/api/v2/pause-reasons', 4); } catch (e) { erros.motivos = e.message; }
+  try {
+    robos = (await listarTudo('/chatapi/1.0/api/v2/bot', 4)).map((b) => Object.fromEntries(Object.entries(b)
+      .filter(([k]) => !/tree|survey|password|token/i.test(k)).map(([k, v]) => [k, v && typeof v === 'object' ? (Array.isArray(v) ? v.length : pessoaCurta(v)) : v])));
+  } catch (e) { erros.robos = e.message; }
+  return { grupos, motivos, robos, erros };
+}
+
 async function sessoes(ids) {
   const out = [];
   for (const id of (Array.isArray(ids) ? ids : []).slice(0, 60)) {
@@ -556,6 +591,7 @@ const srv = http.createServer(async (req, res) => {
     if (req.method === 'POST' && u.pathname === '/sessoes') return enviarJson(200, { itens: await sessoes((await corpoJson(req)).ids) });
     if (req.method === 'POST' && u.pathname === '/sessoes-janela') return enviarJson(200, await sessoesJanela(await corpoJson(req)));
     if (req.method === 'POST' && u.pathname === '/conversa') return enviarJson(200, await conversa((await corpoJson(req)).sessionId));
+    if (req.method === 'GET' && u.pathname === '/config-atendimento') return enviarJson(200, await configAtendimento());
     if (req.method === 'GET' && u.pathname === '/agentes') return enviarJson(200, await agentes());
     let mt;
     if (req.method === 'GET' && (mt = u.pathname.match(/^\/templates\/(\d+)$/))) return enviarJson(200, await templateBruto(mt[1]));

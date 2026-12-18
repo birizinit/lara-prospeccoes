@@ -57,6 +57,9 @@ const fake = http.createServer((req, res) => {
     }
     if (req.url === '/chatapi/1.0/api/v2/pause-reasons') { st.mot++; return j(200, { results: [{ id: 2, value: 'Almoço (1h)', pauseTime: 60, controlPauseTime: true, active: true }] }); }
     if (req.url === '/chatapi/1.0/api/v2/user-session/count') { st.contagens.push(c.conditions); return j(200, 120); }
+    if (req.url === '/chatapi/1.0/api/v2/groups') return j(200, { results: c.page ? [] : [{ id: 4, name: 'Equipe Final', pausedTransfer: false, inactivityAction: 'TRANSFER_GROUP', inactivityGroup: 1,
+      inactivityAgent: { id: 9, userName: 'priscila', email: 'segredo@x', cpf: 'segredo' }, operation: { id: 2, name: 'Op', senha: 'segredo' }, channels: ['WHATSAPP'] }] });
+    if (req.url === '/chatapi/1.0/api/v2/bot') return j(200, { results: [{ id: 3, name: 'V50', botTree: 'segredo-arvore', token: 'segredo' }] });
     if (req.url === '/chatapi/1.0/api/v2/user-session/save') { st.salvas.push(c); st.sessDb[c.id] = c; return j(200, c); }
     if (req.url === '/chatapi/1.0/api/v2/user-session' && c.conditions[0].key === 'id' && st.sessDb[c.conditions[0].value]) {
       return j(200, { results: [JSON.parse(JSON.stringify(st.sessDb[c.conditions[0].value]))] });
@@ -243,6 +246,12 @@ const fake = http.createServer((req, res) => {
       'teste-sessao: restaurar de novo não salva nada');
     ok((await ts({ acao: 'x', telefone: '5511940144886', sessionId: 8001 })).j.ok === false, 'teste-sessao: ação desconhecida é recusada');
     st.comTeste = false;
+    const cfg = await req('GET', '/config-atendimento');
+    ok(cfg.s === 200 && cfg.j.grupos[0].name === 'Equipe Final' && cfg.j.grupos[0].inactivityAction === 'TRANSFER_GROUP' && cfg.j.grupos[0].inactivityAgent.userName === 'priscila'
+      && cfg.j.motivos.length === 1 && cfg.j.robos[0].name === 'V50', 'config-atendimento: grupos, motivos de pausa e robôs', cfg.j);
+    ok(!/segredo/.test(JSON.stringify(cfg.j)), 'config-atendimento: sem e-mail, CPF, árvore nem token');
+    ok((await req('GET', '/config-atendimento', null, false)).s === 401, 'config-atendimento: sem a chave, 401');
+    st.mot = 0;
 
     // ---- atendentes (página Agentes pausados do Aeroporto de Oportunidades) ----
     ok((await req('GET', '/agentes', null, false)).s === 401, 'agentes: sem a chave, 401');
